@@ -214,9 +214,70 @@ slurm-q() {
 # slurm-last-user-jobs -j <jobid>      - Detailansicht eines Jobs
 # Defaults: 20 Jobs, lookback 7 Tage.  Ohne Argumente: interaktiver Modus.
 # =============================================================================
-# Feldbreiten: -P entfernt Padding, trunciert aber trotzdem - daher großzügige Breiten
-_SH_LUJ_FETCH_FMT='JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,Submit%20,NNodes%8,NodeList%64,User%24,WorkDir%128,Command%128,StdOut%128,Reason%64'
-_SH_LUJ_TABLE_FMT='JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,NNodes%8,NodeList%64,User%24,WorkDir%128,Command%128,StdOut%128'
+# sacct-Feld "Command" wird von manchen SLURM-Versionen abgelehnt
+# ("Invalid field requested") - einmalig proben und cachen
+_SH_SACCT_CMD_OK=""
+_sh_sacct_cmd_ok() {
+    if [[ -z "$_SH_SACCT_CMD_OK" ]]; then
+        local err
+        err="$(sacct -P -n -X -S now-1hour --format=Command%128 2>&1 >/dev/null)"
+        if [[ "$err" == *"Invalid field"* ]]; then
+            _SH_SACCT_CMD_OK=0
+        else
+            _SH_SACCT_CMD_OK=1
+        fi
+    fi
+    (( _SH_SACCT_CMD_OK == 1 ))
+}
+
+# sacct-Format + Feldnamen der luj-Abfragen (ohne Command, falls nicht unterstützt)
+_sh_luj_fmt() {  # $1 = fetch|table
+    local has_cmd=0
+    _sh_sacct_cmd_ok && has_cmd=1
+    case "$1" in
+        fetch)
+            if (( has_cmd )); then
+                printf '%s' 'JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,Submit%20,NNodes%8,NodeList%64,User%24,WorkDir%128,Command%128,StdOut%128,Reason%64'
+            else
+                printf '%s' 'JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,Submit%20,NNodes%8,NodeList%64,User%24,WorkDir%128,StdOut%128,Reason%64'
+            fi ;;
+        table)
+            if (( has_cmd )); then
+                printf '%s' 'JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,NNodes%8,NodeList%64,User%24,WorkDir%128,Command%128,StdOut%128'
+            else
+                printf '%s' 'JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,NNodes%8,NodeList%64,User%24,WorkDir%128,StdOut%128'
+            fi ;;
+    esac
+}
+_sh_luj_fields() {  # $1 = fetch|table -> Feldnamen (Reihenfolge = Spalten)
+    local has_cmd=0
+    _sh_sacct_cmd_ok && has_cmd=1
+    case "$1" in
+        fetch)
+            if (( has_cmd )); then
+                printf '%s' 'JobID JobName Partition State ExitCode DerivedExitCode Elapsed End Start Submit NNodes NodeList User WorkDir Command StdOut Reason'
+            else
+                printf '%s' 'JobID JobName Partition State ExitCode DerivedExitCode Elapsed End Start Submit NNodes NodeList User WorkDir StdOut Reason'
+            fi ;;
+        table)
+            if (( has_cmd )); then
+                printf '%s' 'JobID JobName Partition State ExitCode DerivedExitCode Elapsed End Start NNodes NodeList User WorkDir Command StdOut'
+            else
+                printf '%s' 'JobID JobName Partition State ExitCode DerivedExitCode Elapsed End Start NNodes NodeList User WorkDir StdOut'
+            fi ;;
+    esac
+}
+
+# Pipe-Zeile nach Feldnamen parsen -> _SH_ROW[name]=wert
+declare -A _SH_ROW=()
+_sh_row_map() {  # $1 = Feldnamen (Leerzeichen), $2 = Zeile
+    local -a names=() vals=()
+    IFS=' ' read -ra names <<< "$1"
+    IFS='|' read -ra vals <<< "$2"
+    local i
+    _SH_ROW=()
+    for i in "${!names[@]}"; do _SH_ROW["${names[i]}"]="${vals[i]:-}"; done
+}
 _SH_LUJ_SHOW=12   # Zeilen im Log-/Jobfile-Auszug
 
 _slurm_luj_usage() {
@@ -236,7 +297,7 @@ USAGE
 # $1 = JobID  -> alle sacct-Felder des (Haupt-)Records als Pipe-Zeile
 _slurm_luj_fetch() {
     local id="$1"
-    sacct -P -n -X -j "$id" --format="$_SH_LUJ_FETCH_FMT" 2>/dev/null | head -n1
+    sacct -P -n -X -j "$id" --format="$(_sh_luj_fmt fetch)" 2>/dev/null | head -n1
 }
 
 _slurm_luj_table() {
@@ -244,7 +305,7 @@ _slurm_luj_table() {
     local user="$1" n="$2"
     local raw
     raw="$(sacct -P -n -X -u "$user" -S now-7days -E now \
-            --format="$_SH_LUJ_TABLE_FMT" 2>/dev/null \
+            --format="$(_sh_luj_fmt table)" 2>/dev/null \
           | awk -F'|' '$1 !~ /\./' \
           | sort -t'|' -k8,8r | head -n "$n")"
     if [[ -z "$raw" ]]; then
@@ -254,23 +315,25 @@ _slurm_luj_table() {
 
     printf '%s\n' "${C_BOLD}$(printf '%-8s %-13s %-24s %-22s %-5s %-8s %-20s %-24s' \
         JOBID WANN WARUM NAME PART NODES JOBFILE LOGFILE)${C_RESET}"
-    local IFS='|'
-    local id name part state exit derived elapsed end start nnodes nodes user_f workdir cmd stdout
-    while read -r id name part state exit derived elapsed end start nnodes nodes user_f workdir cmd stdout; do
-        [[ -n "$id" ]] || continue
+    local tfields row
+    tfields="$(_sh_luj_fields table)"
+    while IFS= read -r row; do
+        [[ -n "$row" ]] || continue
+        _sh_row_map "$tfields" "$row"
         local color wann warum jobfile logfile
-        color="$(_sh_state_color "$state")"
-        wann="$(date -d "$end" '+%m-%d %H:%M' 2>/dev/null || echo "$end")"
-        wann="$wann ${elapsed}"
-        warum="$(_sh_warum "$state" "$exit" "$derived" "$nodes")"
-        jobfile="$(_sh_resolve_jobfile "$cmd" "$workdir")"
-        [[ -f "$jobfile" ]] || jobfile="$jobfile?"
+        color="$(_sh_state_color "${_SH_ROW[State]:-}")"
+        wann="$(date -d "${_SH_ROW[End]:-}" '+%m-%d %H:%M' 2>/dev/null || echo "${_SH_ROW[End]:-?}")"
+        wann="$wann ${_SH_ROW[Elapsed]:-}"
+        warum="$(_sh_warum "${_SH_ROW[State]:-}" "${_SH_ROW[ExitCode]:-}" "${_SH_ROW[DerivedExitCode]:-}" "${_SH_ROW[NodeList]:-}")"
+        jobfile=""
+        [[ -n "${_SH_ROW[Command]:-}" ]] && jobfile="$(_sh_resolve_jobfile "${_SH_ROW[Command]}" "${_SH_ROW[WorkDir]:-}")"
+        [[ -n "$jobfile" && -f "$jobfile" ]] || jobfile="${jobfile:+$jobfile?}"
         logfile=""
-        if [[ -n "$stdout" ]]; then
-            logfile="$(_sh_expand_logpattern "$stdout" "$id" "$user_f" "${nodes%%,*}" "$name")"
+        if [[ -n "${_SH_ROW[StdOut]:-}" ]]; then
+            logfile="$(_sh_expand_logpattern "${_SH_ROW[StdOut]}" "${_SH_ROW[JobID]:-}" "${_SH_ROW[User]:-}" "${_SH_ROW[NodeList]%%,*}" "${_SH_ROW[JobName]:-}")"
         fi
         if [[ -z "$logfile" || ! -f "$logfile" ]]; then
-            logfile="$(_sh_glob_logfile "$workdir" "$id")"
+            logfile="$(_sh_glob_logfile "${_SH_ROW[WorkDir]:-}" "${_SH_ROW[JobID]:-}")"
         fi
         if [[ -n "$logfile" && -f "$logfile" ]]; then
             logfile="$(_sh_base "$logfile")"
@@ -281,8 +344,8 @@ _slurm_luj_table() {
         fi
         jobfile="$(_sh_base "$jobfile")"
         printf '%-8s %-13s %s%-24.24s%s %-22.22s %-5.5s %-8.8s %-20.20s %-24.24s\n' \
-            "$id" "$wann" "$color" "$warum" "$C_RESET" "$name" "$part" \
-            "${nodes:-1}" "$jobfile" "$logfile"
+            "${_SH_ROW[JobID]:-}" "$wann" "$color" "$warum" "$C_RESET" "${_SH_ROW[JobName]:-}" "${_SH_ROW[Partition]:-}" \
+            "${_SH_ROW[NodeList]:-1}" "$jobfile" "$logfile"
     done <<< "$raw"
 }
 
@@ -318,40 +381,40 @@ _slurm_luj_details() {
         return 1
     fi
 
-    local -a fields=(JobID JobName Partition State ExitCode DerivedExitCode Elapsed End Start Submit NNodes NodeList User WorkDir Command StdOut Reason)
-    local IFS='|'
-    read -ra vals <<< "$row"
-    unset IFS
+    local -a fields=()
+    IFS=' ' read -ra fields <<< "$(_sh_luj_fields fetch)"
+    _sh_row_map "$(_sh_luj_fields fetch)" "$row"
     echo "${C_BOLD}── Job $id ─────────────────────────────────────────────${C_RESET}"
-    local i
-    for i in "${!fields[@]}"; do
-        [[ -n "${vals[$i]:-}" ]] || continue
-        case "${fields[$i]}" in
+    local fn
+    for fn in "${fields[@]}"; do
+        [[ -n "${_SH_ROW[$fn]:-}" ]] || continue
+        case "$fn" in
             WorkDir|Command|StdOut)
-                printf '  %-16s %s\n' "${fields[$i]}" "$(_sh_shortdir "${vals[$i]}")" ;;
+                printf '  %-16s %s\n' "$fn" "$(_sh_shortdir "${_SH_ROW[$fn]}")" ;;
             *)
-                printf '  %-16s %s\n' "${fields[$i]}" "${vals[$i]}" ;;
+                printf '  %-16s %s\n' "$fn" "${_SH_ROW[$fn]}" ;;
         esac
     done
 
     # Jobfile
-    local jobfile
-    jobfile="$(_sh_resolve_jobfile "${vals[14]:-}" "${vals[13]:-}")"
-    if [[ -r "$jobfile" ]]; then
+    local jobfile=""
+    [[ -n "${_SH_ROW[Command]:-}" ]] && \
+        jobfile="$(_sh_resolve_jobfile "${_SH_ROW[Command]}" "${_SH_ROW[WorkDir]:-}")"
+    if [[ -n "$jobfile" && -r "$jobfile" ]]; then
         echo "${C_BOLD}── Jobfile: $(_sh_shortdir "$jobfile") ──${C_RESET}"
         sed -n "1,${_SH_LUJ_SHOW}p" "$jobfile" | sed 's/^/  /'
-    else
+    elif [[ -n "$jobfile" ]]; then
         echo "  (Jobfile nicht lesbar: $(_sh_shortdir "$jobfile"))"
     fi
 
     # Log
     local logfile
-    logfile="$(_sh_expand_logpattern "${vals[15]:-}" "$id" "${vals[12]:-}" "${vals[11]%%,*}" "${vals[1]:-}")"
-    [[ -z "$logfile" || ! -f "$logfile" ]] && logfile="$(_sh_glob_logfile "${vals[13]:-}" "$id")"
+    logfile="$(_sh_expand_logpattern "${_SH_ROW[StdOut]:-}" "$id" "${_SH_ROW[User]:-}" "${_SH_ROW[NodeList]%%,*}" "${_SH_ROW[JobName]:-}")"
+    [[ -z "$logfile" || ! -f "$logfile" ]] && logfile="$(_sh_glob_logfile "${_SH_ROW[WorkDir]:-}" "$id")"
     if [[ -n "$logfile" && -r "$logfile" ]]; then
         echo "${C_BOLD}── Log (letzte $_SH_LUJ_SHOW Zeilen): $(_sh_shortdir "$logfile") ──${C_RESET}"
         tail -n "$_SH_LUJ_SHOW" "$logfile" | sed 's/^/  /'
-        if [[ "${vals[3]:-}" == FAILED* ]]; then
+        if [[ "${_SH_ROW[State]:-}" == FAILED* ]]; then
             echo "${C_BOLD}── Fehlermuster im Log ──${C_RESET}"
             grep -nE 'Traceback|CUDA|error|Error|ERROR|out of memory|OOM|Killed|Fatal|FATAL' "$logfile" 2>/dev/null | tail -n 8 | sed 's/^/  /' \
                 || echo "  (keine typischen Fehlermuster gefunden)"
@@ -630,14 +693,16 @@ slurm-requeue-failed() {
     local user="${1:-$USER}"
     _sh_need sacct scontrol || return 1
 
+    local fmt='JobID%20,JobName%64,State%24,End%20,ExitCode%12,WorkDir%128,Command%128'
+    _sh_sacct_cmd_ok || fmt='JobID%20,JobName%64,State%24,End%20,ExitCode%12,WorkDir%128'
     local raw
     raw="$(sacct -P -n -X -u "$user" -S now-1day -E now \
-            --format='JobID%20,JobName%64,State%24,End%20,ExitCode%12,WorkDir%128,Command%128' \
+            --format="$fmt" 2>/dev/null \
           | awk -F'|' '$1 !~ /\./ && $3 ~ /^FAILED/')"
     if [[ -z "$raw" ]]; then
         printf 'keine fehlgeschlagenen Jobs von %s in den letzten 24 h\n' "$user"
         # Befehlszeile mit ausgeben, damit der Anwender manuell nachjustieren kann
-        local _cmd="sacct -P -n -X -u $user -S now-1day -E now --format='JobID%20,JobName%64,State%24,End%20,ExitCode%12,WorkDir%128,Command%128' | awk -F'|' '\$1 !~ /\\./ && \$3 ~ /^FAILED/'"
+        local _cmd="sacct -P -n -X -u $user -S now-1day -E now --format='$fmt' | awk -F'|' '\$1 !~ /\\./ && \$3 ~ /^FAILED/'"
         printf '%shinweis: selbst pruefen (Nutzer/Zeitraum anpassen):\n  %s%s\n' \
             "${C_DIM:-}" "$_cmd" "${C_RESET:-}"
         return 0
@@ -645,13 +710,19 @@ slurm-requeue-failed() {
 
     echo "${C_BOLD}Fehlgeschlagene Jobs (24 h) von $user:${C_RESET}"
     local -a ids=()
-    local i=0 line id name state end exitc workdir cmd
-    while IFS='|' read -r id name state end exitc workdir cmd; do
-        [[ -n "$id" ]] || continue
-        i=$((i+1)); ids+=("$id")
+    local i=0 line
+    local rfields='JobID JobName State End ExitCode WorkDir'
+    _sh_sacct_cmd_ok && rfields+=' Command'
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        _sh_row_map "$rfields" "$line"
+        i=$((i+1)); ids+=("${_SH_ROW[JobID]:-}")
+        local jobfile="-"
+        [[ -n "${_SH_ROW[Command]:-}" ]] && \
+            jobfile="$(_sh_base "$(_sh_resolve_jobfile "${_SH_ROW[Command]}" "${_SH_ROW[WorkDir]:-}")")"
         printf '  %2d) %-9s %-10.10s %-22.22s %s\n' \
-            "$i" "$id" "$(_sh_base "$(_sh_resolve_jobfile "$cmd" "$workdir")")" \
-            "$(date -d "$end" '+%m-%d %H:%M' 2>/dev/null || echo "$end")"
+            "$i" "${_SH_ROW[JobID]:-}" "$jobfile" \
+            "$(date -d "${_SH_ROW[End]:-}" '+%m-%d %H:%M' 2>/dev/null || echo "${_SH_ROW[End]:-?}")"
     done <<< "$raw"
 
     local pick
@@ -676,9 +747,12 @@ slurm-requeue-failed() {
             echo "${C_GREEN}ok${C_RESET}"
         else
             echo "${C_RED}verweigert${C_RESET} (Requeue-Flag fehlt oder keine Rechte)"
-            jobfile="$(_sh_resolve_jobfile "$(sacct -P -n -X -j "$id" --format=Command%128 2>/dev/null | head -n1)" \
-                                                "$(sacct -P -n -X -j "$id" --format=WorkDir%128 2>/dev/null | head -n1)")"
-            if [[ -r "$jobfile" ]]; then
+            local cmd workdir
+            cmd="$(sacct -P -n -X -j "$id" --format=Command%128 2>/dev/null | head -n1)"
+            workdir="$(sacct -P -n -X -j "$id" --format=WorkDir%128 2>/dev/null | head -n1)"
+            jobfile=""
+            [[ -n "$cmd" ]] && jobfile="$(_sh_resolve_jobfile "$cmd" "$workdir")"
+            if [[ -n "$jobfile" && -f "$jobfile" ]]; then
                 read -r -p "    Stattdessen resubmit? sbatch $(_sh_shortdir "$jobfile") [j/N] " ans
                 if [[ "$ans" == [yYjJ]* ]]; then
                     ( cd "$(dirname "$jobfile")" && sbatch "$(basename "$jobfile")" ) \
