@@ -163,6 +163,28 @@ _sh_glob_logfile() {
     [[ -n "$hit" ]] && echo "$hit"
 }
 
+# $1 = Jobfile  $2 = output|error  -> Pfad aus #SBATCH-Direktiven (--output/-o, --error/-e)
+_sh_jobfile_logpath() {
+    local f="$1" kind="$2"
+    [[ -r "$f" ]] || return 0
+    awk -v kind="$kind" '
+        /^#SBATCH/ {
+            for (i = 2; i <= NF; i++) {
+                if (kind == "output") {
+                    if ($i ~ /^--output=/) { print substr($i, 10); exit }
+                    else if ($i == "--output" && i < NF) { print $(i+1); exit }
+                    else if ($i ~ /^-o./ && length($i) > 2) { print substr($i, 3); exit }
+                    else if ($i == "-o" && i < NF) { print $(i+1); exit }
+                } else {
+                    if ($i ~ /^--error=/) { print substr($i, 9); exit }
+                    else if ($i == "--error" && i < NF) { print $(i+1); exit }
+                    else if ($i ~ /^-e./ && length($i) > 2) { print substr($i, 3); exit }
+                    else if ($i == "-e" && i < NF) { print $(i+1); exit }
+                }
+            }
+        }' "$f" 2>/dev/null
+}
+
 # ---- kurze Pfaddarstellung ----------------------------------------------------
 _sh_base() { echo "${1##*/}"; }
 
@@ -237,9 +259,9 @@ _sh_luj_fmt() {  # $1 = fetch|table
     case "$1" in
         fetch)
             if (( has_cmd )); then
-                printf '%s' 'JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,Submit%20,NNodes%8,NodeList%64,User%24,WorkDir%128,Command%128,StdOut%128,Reason%64'
+                printf '%s' 'JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,Submit%20,NNodes%8,NodeList%64,User%24,WorkDir%128,Command%128,StdOut%128,StdErr%128,Reason%64'
             else
-                printf '%s' 'JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,Submit%20,NNodes%8,NodeList%64,User%24,WorkDir%128,StdOut%128,Reason%64'
+                printf '%s' 'JobID%20,JobName%64,Partition%20,State%24,ExitCode%12,DerivedExitCode%12,Elapsed%12,End%20,Start%20,Submit%20,NNodes%8,NodeList%64,User%24,WorkDir%128,StdOut%128,StdErr%128,Reason%64'
             fi ;;
         table)
             if (( has_cmd )); then
@@ -255,9 +277,9 @@ _sh_luj_fields() {  # $1 = fetch|table -> Feldnamen (Reihenfolge = Spalten)
     case "$1" in
         fetch)
             if (( has_cmd )); then
-                printf '%s' 'JobID JobName Partition State ExitCode DerivedExitCode Elapsed End Start Submit NNodes NodeList User WorkDir Command StdOut Reason'
+                printf '%s' 'JobID JobName Partition State ExitCode DerivedExitCode Elapsed End Start Submit NNodes NodeList User WorkDir Command StdOut StdErr Reason'
             else
-                printf '%s' 'JobID JobName Partition State ExitCode DerivedExitCode Elapsed End Start Submit NNodes NodeList User WorkDir StdOut Reason'
+                printf '%s' 'JobID JobName Partition State ExitCode DerivedExitCode Elapsed End Start Submit NNodes NodeList User WorkDir StdOut StdErr Reason'
             fi ;;
         table)
             if (( has_cmd )); then
@@ -2701,16 +2723,119 @@ _stui_pick_jobid() {
     [[ -n "$_STUI_PICK" ]]
 }
 
+# Pfade fuer Jobfile + Logs eines Jobs auflösen (sacct, Fallback scontrol).
+# Setzt _SH_JOB_JOBFILE, _SH_JOB_LOG (Output) und _SH_JOB_ERR (Error, ggf. == _SH_JOB_LOG);
+# rc 1, wenn gar nichts gefunden wurde. Reihenfolge: Jobfile-Direktiven,
+# dann sacct/scontrol-Felder, dann Glob im WorkDir.
+_stui_job_paths() {  # $1 = JobID
+    local id="$1" row
+    _SH_JOB_JOBFILE=""; _SH_JOB_LOG=""; _SH_JOB_ERR=""
+    row="$(_slurm_luj_fetch "$id")"
+    local jobname="" user="" node="" workdir="" stdout="" stderr=""
+    if [[ -n "$row" ]]; then
+        _sh_row_map "$(_sh_luj_fields fetch)" "$row"
+        jobname="${_SH_ROW[JobName]:-}"; user="${_SH_ROW[User]:-}"
+        node="${_SH_ROW[NodeList]%%,*}"; workdir="${_SH_ROW[WorkDir]:-}"
+        stdout="${_SH_ROW[StdOut]:-}"; stderr="${_SH_ROW[StdErr]:-}"
+        [[ -n "${_SH_ROW[Command]:-}" ]] && \
+            _SH_JOB_JOBFILE="$(_sh_resolve_jobfile "${_SH_ROW[Command]}" "$workdir")"
+    else
+        local det cmd
+        det="$(scontrol show job "$id" 2>/dev/null)" || det=""
+        [[ -n "$det" ]] || return 1
+        jobname="$(_sh_sctrl_val "$det" JobName)"
+        user="$(_sh_sctrl_val "$det" UserId)"; user="${user%%(*}"
+        node="$(_sh_sctrl_val "$det" NodeList)"
+        workdir="$(_sh_sctrl_val "$det" WorkDir)"
+        stdout="$(_sh_sctrl_val "$det" StdOut)"
+        stderr="$(_sh_sctrl_val "$det" StdErr)"
+        cmd="$(_sh_sctrl_val "$det" Command)"
+        [[ -n "$cmd" ]] && _SH_JOB_JOBFILE="$(_sh_resolve_jobfile "$cmd" "$workdir")"
+    fi
+    # Fallback ohne Command (sacct-Feld nicht unterstützt): genau ein *.job/*.sh im WorkDir?
+    if [[ -z "$_SH_JOB_JOBFILE" && -n "$workdir" && -d "$workdir" ]]; then
+        local -a cands=() f
+        for f in "$workdir"/*.job "$workdir"/*.sh; do
+            [[ -f "$f" ]] && cands+=("$f")
+        done
+        (( ${#cands[@]} == 1 )) && _SH_JOB_JOBFILE="${cands[0]}"
+    fi
+    # Logs: zuerst aus dem Jobfile (#SBATCH --output/--error), sonst sacct/scontrol
+    local o="" e=""
+    if [[ -n "$_SH_JOB_JOBFILE" && -r "$_SH_JOB_JOBFILE" ]]; then
+        o="$(_sh_jobfile_logpath "$_SH_JOB_JOBFILE" output)"
+        e="$(_sh_jobfile_logpath "$_SH_JOB_JOBFILE" error)"
+        o="$(_sh_expand_logpattern "$o" "$id" "$user" "$node" "$jobname")"
+        e="$(_sh_expand_logpattern "$e" "$id" "$user" "$node" "$jobname")"
+    fi
+    [[ -n "$o" ]] || o="$(_sh_expand_logpattern "$stdout" "$id" "$user" "$node" "$jobname")"
+    [[ -n "$e" ]] || e="$(_sh_expand_logpattern "$stderr" "$id" "$user" "$node" "$jobname")"
+    # relative Pfade gegen das WorkDir auflösen
+    [[ -n "$o" && "$o" != /* && -n "$workdir" ]] && o="$workdir/$o"
+    [[ -n "$e" && "$e" != /* && -n "$workdir" ]] && e="$workdir/$e"
+    [[ -n "$o" ]] && _SH_JOB_LOG="$o"
+    [[ -n "$e" ]] && _SH_JOB_ERR="$e"
+    # Fallback: Glob im WorkDir
+    if [[ -z "$_SH_JOB_LOG" && -n "$workdir" ]]; then
+        _SH_JOB_LOG="$(_sh_glob_logfile "$workdir" "$id")"
+    fi
+    [[ -n "$_SH_JOB_JOBFILE" || -n "$_SH_JOB_LOG" || -n "$_SH_JOB_ERR" ]]
+}
+
+# Datei im TUI durchblättern (20 Zeilen pro Seite, Enter = weiter, q = Ende).
+# $1 = Pfad  $2 = Titel  $3 = start|end (Logs ab Ende, Jobfile ab Anfang)
+_stui_show_file() {
+    local f="$1" title="$2" dir="${3:-start}" n=0 lo hi ans
+    [[ -r "$f" ]] || { printf '  %s%s nicht lesbar%s\n' "$C_RED" "$f" "${C_RESET:-}"; return 1; }
+    n="$(wc -l < "$f" 2>/dev/null || echo 0)"
+    if (( n == 0 )); then
+        printf '  %s%s ist leer%s\n' "$C_DIM" "$(_sh_shortdir "$f")" "${C_RESET:-}"
+        return 0
+    fi
+    printf '%s%s: %s (%s Zeilen)%s\n' "$C_BOLD" "$title" "$(_sh_shortdir "$f")" "$n" "${C_RESET:-}"
+    local page=20
+    if [[ "$dir" == end ]]; then
+        hi=$n; lo=$(( hi - page + 1 )); (( lo < 1 )) && lo=1
+        while :; do
+            sed -n "${lo},${hi}p" "$f" | sed 's/^/  /'
+            (( lo <= 1 )) && break
+            read -r -p "  [Enter] ältere Zeilen · [q] abbrechen · Zeile $(( lo - 1 ))/$n: " ans || break
+            [[ "$ans" == [qQ]* ]] && break
+            hi=$(( lo - 1 )); lo=$(( hi - page + 1 )); (( lo < 1 )) && lo=1
+        done
+    else
+        lo=1; hi=$(( lo + page - 1 )); (( hi > n )) && hi=$n
+        while :; do
+            sed -n "${lo},${hi}p" "$f" | sed 's/^/  /'
+            (( hi >= n )) && break
+            read -r -p "  [Enter] weiter · [q] abbrechen · Zeile $(( hi + 1 ))/$n: " ans || break
+            [[ "$ans" == [qQ]* ]] && break
+            lo=$(( hi + 1 )); hi=$(( lo + page - 1 )); (( hi > n )) && hi=$n
+        done
+    fi
+    printf '\n'
+}
+
 # Aktionen auf einen gewaehlten Job — angebotene Aktionen haengen am State
 # und an der Ownership (_STUI_PICK_STATE/_STUI_PICK_OWN aus _stui_pick_jobid).
 # $1 = JobID, $2 = 1 wenn Details schon gezeigt wurden
 _stui_job_actions() {
-    local id="$1" shown="${2:-0}"
+    local id="$1" shown="${2:-0}" have_paths=0
+    _stui_job_paths "$id" && have_paths=1
     while true; do
         local -a acts=() actids=()
         (( shown )) || { acts+=("Details anzeigen        (slurm-last-user-jobs -j)"); actids+=("details"); }
         [[ "${_STUI_PICK_STATE:-}" == PENDING ]] \
             && { acts+=("Wartedetails         (slurm-pending)"); actids+=("pending"); }
+        if (( have_paths )); then
+            [[ -n "${_SH_JOB_JOBFILE:-}" ]] \
+                && { acts+=("Jobfile anzeigen       (sbatch-Skript)"); actids+=("jobfile"); }
+            [[ -n "${_SH_JOB_LOG:-}" ]] \
+                && { acts+=("Log anzeigen           (Output)"); actids+=("log"); }
+            if [[ -n "${_SH_JOB_ERR:-}" && "${_SH_JOB_ERR}" != "${_SH_JOB_LOG:-}" ]]; then
+                acts+=("Fehler-Log anzeigen    (Error)"); actids+=("errlog")
+            fi
+        fi
         [[ "${_STUI_PICK_OWN:-0}" == 1 ]] \
             && { acts+=("Job abbrechen         (slurm-cancel)"); actids+=("cancel"); }
         acts+=("Zurück"); actids+=("back")
@@ -2720,6 +2845,9 @@ _stui_job_actions() {
         case "${actids[_STUI_MENU_SEL]}" in
             details) _stui_call sacct slurm-last-user-jobs -j "$id"; _stui_pause ;;
             pending) _stui_call squeue slurm-pending "$id"; _stui_pause ;;
+            jobfile) _stui_show_file "$_SH_JOB_JOBFILE" "Jobfile" start ;;
+            log)     _stui_show_file "$_SH_JOB_LOG" "Log" end ;;
+            errlog)  _stui_show_file "$_SH_JOB_ERR" "Fehler-Log" end ;;
             cancel)
                 local ans
                 read -r -p "  Job $id abbrechen? [j/N] " ans || ans=""
