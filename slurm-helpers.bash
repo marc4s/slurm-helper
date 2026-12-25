@@ -187,16 +187,32 @@ _sh_jobfile_logpath() {
         }' "$f" 2>/dev/null
 }
 
+# $1 = Jobfile  -> Wert von #SBATCH --job-name=<x> / -J <x>, leer wenn nicht gesetzt
+_sh_jobfile_jobname() {
+    local f="$1"
+    [[ -r "$f" ]] || return 0
+    awk '
+        /^#SBATCH/ {
+            for (i = 2; i <= NF; i++) {
+                if ($i ~ /^--job-name=/) { print substr($i, 12); exit }
+                else if ($i == "--job-name" && i < NF) { print $(i+1); exit }
+                else if ($i ~ /^-J./ && length($i) > 2) { print substr($i, 3); exit }
+                else if ($i == "-J" && i < NF) { print $(i+1); exit }
+            }
+        }' "$f" 2>/dev/null
+}
+
 # Pfade für Jobfile + Logs eines Jobs auflösen — gemeinsam genutzt von der CLI
 # (slurm-jobfile/slurm-jobpath) und der TUI. Setzt _SH_JOB_JOBFILE, _SH_JOB_LOG
-# (Output) und _SH_JOB_ERR (Error, ggf. == _SH_JOB_LOG); rc 1, wenn gar nichts
-# gefunden wurde. Reihenfolge: sacct-Felder (Command), sonst scontrol-Queue
-# (laufende/wartende Jobs), dann eindeutiges *.job/*.sh im WorkDir. Damit
+# (Output), _SH_JOB_ERR (Error, ggf. == _SH_JOB_LOG) und _SH_JOB_DIAG (Diagnose-
+# text für die Fehlermeldung, leer bei Erfolg); rc 1, wenn gar nichts gefunden
+# wurde. Reihenfolge: sacct-Feld Command, sonst scontrol-Queue (laufende/
+# wartende Jobs), dann WorkDir-Suche mit Bewertung der Kandidaten. Damit
 # klappt die Auflösung auch für beendete/gecancelte Jobs, für die
 # "scontrol show job" nicht mehr funktioniert.
 _sh_job_resolve() {  # $1 = JobID
     local id="$1" row
-    _SH_JOB_JOBFILE=""; _SH_JOB_LOG=""; _SH_JOB_ERR=""
+    _SH_JOB_JOBFILE=""; _SH_JOB_LOG=""; _SH_JOB_ERR=""; _SH_JOB_DIAG=""
     row="$(_slurm_luj_fetch "$id")"
     local jobname="" user="" node="" workdir="" stdout="" stderr=""
     if [[ -n "$row" ]]; then
@@ -204,13 +220,23 @@ _sh_job_resolve() {  # $1 = JobID
         jobname="${_SH_ROW[JobName]:-}"; user="${_SH_ROW[User]:-}"
         node="${_SH_ROW[NodeList]%%,*}"; workdir="${_SH_ROW[WorkDir]:-}"
         stdout="${_SH_ROW[StdOut]:-}"; stderr="${_SH_ROW[StdErr]:-}"
-        [[ -n "${_SH_ROW[Command]:-}" ]] && \
-            _SH_JOB_JOBFILE="$(_sh_resolve_jobfile "${_SH_ROW[Command]}" "$workdir")"
+        if [[ -n "${_SH_ROW[Command]:-}" ]]; then
+            local cmdpath
+            cmdpath="$(_sh_resolve_jobfile "${_SH_ROW[Command]}" "$workdir")"
+            if [[ -f "$cmdpath" ]]; then
+                _SH_JOB_JOBFILE="$cmdpath"
+            else
+                _SH_JOB_DIAG="Command-Pfad '$cmdpath' (aus sacct) existiert nicht."
+            fi
+        fi
     else
         local det cmd
-        _sh_need scontrol || return 1
+        _sh_need scontrol || { _SH_JOB_DIAG="scontrol nicht installiert."; return 1; }
         det="$(scontrol show job "$id" 2>/dev/null)" || det=""
-        [[ -n "$det" ]] || return 1
+        if [[ -z "$det" ]]; then
+            _SH_JOB_DIAG="Job $id weder in der sacct-Historie noch in der Queue (scontrol show job)."
+            return 1
+        fi
         jobname="$(_sh_sctrl_val "$det" JobName)"
         user="$(_sh_sctrl_val "$det" UserId)"; user="${user%%(*}"
         node="$(_sh_sctrl_val "$det" NodeList)"
@@ -218,18 +244,67 @@ _sh_job_resolve() {  # $1 = JobID
         stdout="$(_sh_sctrl_val "$det" StdOut)"
         stderr="$(_sh_sctrl_val "$det" StdErr)"
         cmd="$(_sh_sctrl_val "$det" Command)"
-        [[ -n "$cmd" ]] && _SH_JOB_JOBFILE="$(_sh_resolve_jobfile "$cmd" "$workdir")"
+        if [[ -n "$cmd" ]]; then
+            local cmdpath
+            cmdpath="$(_sh_resolve_jobfile "$cmd" "$workdir")"
+            if [[ -f "$cmdpath" ]]; then
+                _SH_JOB_JOBFILE="$cmdpath"
+            else
+                _SH_JOB_DIAG="Command-Pfad '$cmdpath' (aus scontrol) existiert nicht."
+            fi
+        fi
     fi
-    # Command-Pfad nur behalten, wenn die Datei wirklich existiert (sonst
-    # z.B. "sbatch" ohne Script-Argument oder inzwischen gelöschte Dateien)
-    [[ -n "$_SH_JOB_JOBFILE" && ! -f "$_SH_JOB_JOBFILE" ]] && _SH_JOB_JOBFILE=""
-    # Fallback ohne Command (sacct-Feld nicht unterstützt): genau ein *.job/*.sh im WorkDir?
+    # Fallback ohne Command (sacct-Feld nicht unterstützt oder Datei inzwischen
+    # gelöscht): WorkDir nach Jobfile-Kandidaten durchsuchen und bewerten:
+    #   +4  #SBATCH --job-name=<JobName> passt exakt (stärkstes Signal)
+    #   +2  Dateiname enthält JobName (case-insensitiv) oder die JobID
+    #   +1  #SBATCH --output-Muster passt zum StdOut-Muster des Jobs
+    # Eindeutiger Kandidat wird übernommen, sonst der mit der höchsten
+    # Punktzahl (Gleichstand: erster). Ohne jedes Signal bleibt es beim
+    # Nichtfinden — _SH_JOB_DIAG meldet dann, was es im WorkDir gab.
     if [[ -z "$_SH_JOB_JOBFILE" && -n "$workdir" && -d "$workdir" ]]; then
-        local -a cands=() f
-        for f in "$workdir"/*.job "$workdir"/*.sh; do
-            [[ -f "$f" ]] && cands+=("$f")
+        local -a cands=()
+        local ext f base score best=0 bestf="" outpat jn
+        for ext in job sh sbatch slurm bash; do
+            for f in "$workdir"/*."$ext"; do
+                [[ -f "$f" ]] || continue
+                cands+=("$f")
+                score=0
+                base="${f##*/}"
+                jn="$(_sh_jobfile_jobname "$f")"
+                if [[ -n "$jobname" && -n "$jn" && "$jn" == "$jobname" ]]; then
+                    score=$(( score + 4 ))
+                fi
+                if [[ -n "$jobname" && "${base,,}" == *"${jobname,,}"* ]] \
+                    || [[ "$base" == *"$id"* ]]; then
+                    score=$(( score + 2 ))
+                fi
+                if [[ -n "$stdout" ]]; then
+                    outpat="$(_sh_jobfile_logpath "$f" output)"
+                    [[ -n "$outpat" && "$outpat" == "${stdout##*/}" ]] \
+                        && score=$(( score + 1 ))
+                fi
+                if (( score > best )); then best=$score; bestf="$f"; fi
+            done
         done
-        (( ${#cands[@]} == 1 )) && _SH_JOB_JOBFILE="${cands[0]}"
+        if (( ${#cands[@]} == 1 )); then
+            _SH_JOB_JOBFILE="${cands[0]}"
+        elif (( best > 0 )); then
+            _SH_JOB_JOBFILE="$bestf"
+        elif (( ${#cands[@]} == 0 )); then
+            _SH_JOB_DIAG="Keine Jobfile-Kandidaten (*.job/*.sh/*.sbatch/*.slurm/*.bash) in '$workdir'."
+        else
+            local shown="" cf
+            for cf in "${cands[@]:0:6}"; do shown+="${shown:+, }${cf##*/}"; done
+            (( ${#cands[@]} > 6 )) && shown+=", …"
+            _SH_JOB_DIAG="${#cands[@]} Jobfile-Kandidaten in '$workdir' ($shown) — keiner passt zu JobName '$jobname'."
+        fi
+    elif [[ -z "$_SH_JOB_JOBFILE" ]]; then
+        if [[ -z "$workdir" ]]; then
+            _SH_JOB_DIAG="Weder sacct noch Queue liefern ein WorkDir für Job $id."
+        else
+            _SH_JOB_DIAG="WorkDir '$workdir' (sacct/Queue) existiert nicht."
+        fi
     fi
     # Logs: zuerst aus dem Jobfile (#SBATCH --output/--error), sonst sacct/scontrol
     local o="" e=""
@@ -250,15 +325,9 @@ _sh_job_resolve() {  # $1 = JobID
     if [[ -z "$_SH_JOB_LOG" && -n "$workdir" ]]; then
         _SH_JOB_LOG="$(_sh_glob_logfile "$workdir" "$id")"
     fi
+    # Bei Erfolg ist die Diagnose nicht mehr relevant
+    [[ -n "$_SH_JOB_JOBFILE" ]] && _SH_JOB_DIAG=""
     [[ -n "$_SH_JOB_JOBFILE" || -n "$_SH_JOB_LOG" || -n "$_SH_JOB_ERR" ]]
-}
-
-# $1 = JobID -> echo Pfad des Jobfiles (rc 1, wenn nicht auffindbar)
-_sh_jobfile_of() {
-    local id="$1"
-    _sh_job_resolve "$id" || return 1
-    [[ -n "$_SH_JOB_JOBFILE" ]] || return 1
-    printf '%s\n' "$_SH_JOB_JOBFILE"
 }
 
 # ---- kurze Pfaddarstellung ----------------------------------------------------
@@ -590,8 +659,8 @@ slurm-last-user-jobs() {
 # slurm-jobfile <jobid>  - Jobfile eines Jobs ausgeben (cat)
 # slurm-jobpath <jobid>  - Pfad des Jobfiles ausgeben
 #   Funktioniert für ALLE Job-States: sacct-Historie (auch beendete/gecancelte
-#   Jobs), Fallback scontrol-Queue (laufende/wartende), dann eindeutiges
-#   *.job/*.sh im WorkDir. Auflösunggeteilt mit der TUI (_sh_job_resolve).
+#   Jobs), Fallback scontrol-Queue (laufende/wartende), dann WorkDir-Suche mit
+#   Bewertung der Kandidaten. Auflösunggeteilt mit der TUI (_sh_job_resolve).
 # =============================================================================
 _sh_jobfile_usage() {
     cat <<'USAGE'
@@ -605,7 +674,9 @@ kennzeichnet beendete Jobs nicht mehr - dann hilft sacct bzw. der WorkDir-Fallba
 Auflösungsreihenfolge:
   1. sacct-Feld Command (sofern der Cluster es liefert)
   2. scontrol show job (solange der Job im Controller bekannt ist)
-  3. eindeutige *.job/*.sh-Datei im WorkDir des Jobs
+  3. WorkDir-Suche: Kandidaten *.job/*.sh/*.sbatch/*.slurm/*.bash werden
+     bewertet (#SBATCH --job-name, Dateiname, --output-Muster); der beste
+     Kandidat gewinnt, bei Gleichstand der erste
 USAGE
 }
 
@@ -620,12 +691,13 @@ slurm-jobpath() {
     done
     [[ -n "$id" ]] || { echo "Usage: slurm-jobpath <jobid>" >&2; return 1; }
     _sh_need sacct || return 1
-    local path
-    path="$(_sh_jobfile_of "$id")" || {
-        echo "Kein Jobfile für Job $id gefunden (sacct-Historie/Queue leer oder kein eindeutiges *.job/*.sh im WorkDir)." >&2
+    _sh_job_resolve "$id" >/dev/null 2>&1 || true
+    if [[ -z "$_SH_JOB_JOBFILE" ]]; then
+        echo "Kein Jobfile für Job $id gefunden." >&2
+        [[ -n "${_SH_JOB_DIAG:-}" ]] && echo "  $_SH_JOB_DIAG" >&2
         return 1
-    }
-    printf '%s\n' "$path"
+    fi
+    printf '%s\n' "$_SH_JOB_JOBFILE"
 }
 
 slurm-jobfile() {
@@ -639,11 +711,13 @@ slurm-jobfile() {
     done
     [[ -n "$id" ]] || { echo "Usage: slurm-jobfile <jobid>" >&2; return 1; }
     _sh_need sacct || return 1
-    local path
-    path="$(_sh_jobfile_of "$id")" || {
-        echo "Kein Jobfile für Job $id gefunden (sacct-Historie/Queue leer oder kein eindeutiges *.job/*.sh im WorkDir)." >&2
+    _sh_job_resolve "$id" >/dev/null 2>&1 || true
+    if [[ -z "$_SH_JOB_JOBFILE" ]]; then
+        echo "Kein Jobfile für Job $id gefunden." >&2
+        [[ -n "${_SH_JOB_DIAG:-}" ]] && echo "  $_SH_JOB_DIAG" >&2
         return 1
-    }
+    fi
+    local path="$_SH_JOB_JOBFILE"
     if [[ ! -r "$path" ]]; then
         echo "Jobfile nicht lesbar: $path" >&2
         return 1
