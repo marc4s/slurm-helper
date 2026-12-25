@@ -14,6 +14,8 @@
 #   slurm-usage [user] [zeitraum]                 – CPU/GPU-Stunden via sacct
 #   slurm-top [intervall]                         – Live-Dashboard (Watch-Loop)
 #   slurm-last-user-jobs [user] [n] | -j <jobid>  – letzte beendete Jobs: wann/warum/jobfile/logfile
+#   slurm-jobfile <jobid>                         – Jobfile jedes Jobs (auch beendeter/gecancellter)
+#   slurm-jobpath <jobid>                         – Pfad des Jobfiles
 #   slurm-sinfo [-q]                              – Tier-Matrix, Partition-Belegung, Problem-Nodes (+Logauszug)
 #   slurm-requeue-failed [user]                   – fehlgeschlagene Jobs (24 h) requeuen/resubmiten
 #   slurm-node ...                                – drain/resume/reserve, Wartungsfenster, drained
@@ -183,6 +185,80 @@ _sh_jobfile_logpath() {
                 }
             }
         }' "$f" 2>/dev/null
+}
+
+# Pfade für Jobfile + Logs eines Jobs auflösen — gemeinsam genutzt von der CLI
+# (slurm-jobfile/slurm-jobpath) und der TUI. Setzt _SH_JOB_JOBFILE, _SH_JOB_LOG
+# (Output) und _SH_JOB_ERR (Error, ggf. == _SH_JOB_LOG); rc 1, wenn gar nichts
+# gefunden wurde. Reihenfolge: sacct-Felder (Command), sonst scontrol-Queue
+# (laufende/wartende Jobs), dann eindeutiges *.job/*.sh im WorkDir. Damit
+# klappt die Auflösung auch für beendete/gecancelte Jobs, für die
+# "scontrol show job" nicht mehr funktioniert.
+_sh_job_resolve() {  # $1 = JobID
+    local id="$1" row
+    _SH_JOB_JOBFILE=""; _SH_JOB_LOG=""; _SH_JOB_ERR=""
+    row="$(_slurm_luj_fetch "$id")"
+    local jobname="" user="" node="" workdir="" stdout="" stderr=""
+    if [[ -n "$row" ]]; then
+        _sh_row_map "$(_sh_luj_fields fetch)" "$row"
+        jobname="${_SH_ROW[JobName]:-}"; user="${_SH_ROW[User]:-}"
+        node="${_SH_ROW[NodeList]%%,*}"; workdir="${_SH_ROW[WorkDir]:-}"
+        stdout="${_SH_ROW[StdOut]:-}"; stderr="${_SH_ROW[StdErr]:-}"
+        [[ -n "${_SH_ROW[Command]:-}" ]] && \
+            _SH_JOB_JOBFILE="$(_sh_resolve_jobfile "${_SH_ROW[Command]}" "$workdir")"
+    else
+        local det cmd
+        _sh_need scontrol || return 1
+        det="$(scontrol show job "$id" 2>/dev/null)" || det=""
+        [[ -n "$det" ]] || return 1
+        jobname="$(_sh_sctrl_val "$det" JobName)"
+        user="$(_sh_sctrl_val "$det" UserId)"; user="${user%%(*}"
+        node="$(_sh_sctrl_val "$det" NodeList)"
+        workdir="$(_sh_sctrl_val "$det" WorkDir)"
+        stdout="$(_sh_sctrl_val "$det" StdOut)"
+        stderr="$(_sh_sctrl_val "$det" StdErr)"
+        cmd="$(_sh_sctrl_val "$det" Command)"
+        [[ -n "$cmd" ]] && _SH_JOB_JOBFILE="$(_sh_resolve_jobfile "$cmd" "$workdir")"
+    fi
+    # Command-Pfad nur behalten, wenn die Datei wirklich existiert (sonst
+    # z.B. "sbatch" ohne Script-Argument oder inzwischen gelöschte Dateien)
+    [[ -n "$_SH_JOB_JOBFILE" && ! -f "$_SH_JOB_JOBFILE" ]] && _SH_JOB_JOBFILE=""
+    # Fallback ohne Command (sacct-Feld nicht unterstützt): genau ein *.job/*.sh im WorkDir?
+    if [[ -z "$_SH_JOB_JOBFILE" && -n "$workdir" && -d "$workdir" ]]; then
+        local -a cands=() f
+        for f in "$workdir"/*.job "$workdir"/*.sh; do
+            [[ -f "$f" ]] && cands+=("$f")
+        done
+        (( ${#cands[@]} == 1 )) && _SH_JOB_JOBFILE="${cands[0]}"
+    fi
+    # Logs: zuerst aus dem Jobfile (#SBATCH --output/--error), sonst sacct/scontrol
+    local o="" e=""
+    if [[ -n "$_SH_JOB_JOBFILE" && -r "$_SH_JOB_JOBFILE" ]]; then
+        o="$(_sh_jobfile_logpath "$_SH_JOB_JOBFILE" output)"
+        e="$(_sh_jobfile_logpath "$_SH_JOB_JOBFILE" error)"
+        o="$(_sh_expand_logpattern "$o" "$id" "$user" "$node" "$jobname")"
+        e="$(_sh_expand_logpattern "$e" "$id" "$user" "$node" "$jobname")"
+    fi
+    [[ -n "$o" ]] || o="$(_sh_expand_logpattern "$stdout" "$id" "$user" "$node" "$jobname")"
+    [[ -n "$e" ]] || e="$(_sh_expand_logpattern "$stderr" "$id" "$user" "$node" "$jobname")"
+    # relative Pfade gegen das WorkDir auflösen
+    [[ -n "$o" && "$o" != /* && -n "$workdir" ]] && o="$workdir/$o"
+    [[ -n "$e" && "$e" != /* && -n "$workdir" ]] && e="$workdir/$e"
+    [[ -n "$o" ]] && _SH_JOB_LOG="$o"
+    [[ -n "$e" ]] && _SH_JOB_ERR="$e"
+    # Fallback: Glob im WorkDir
+    if [[ -z "$_SH_JOB_LOG" && -n "$workdir" ]]; then
+        _SH_JOB_LOG="$(_sh_glob_logfile "$workdir" "$id")"
+    fi
+    [[ -n "$_SH_JOB_JOBFILE" || -n "$_SH_JOB_LOG" || -n "$_SH_JOB_ERR" ]]
+}
+
+# $1 = JobID -> echo Pfad des Jobfiles (rc 1, wenn nicht auffindbar)
+_sh_jobfile_of() {
+    local id="$1"
+    _sh_job_resolve "$id" || return 1
+    [[ -n "$_SH_JOB_JOBFILE" ]] || return 1
+    printf '%s\n' "$_SH_JOB_JOBFILE"
 }
 
 # ---- kurze Pfaddarstellung ----------------------------------------------------
@@ -511,6 +587,71 @@ slurm-last-user-jobs() {
 }
 
 # =============================================================================
+# slurm-jobfile <jobid>  - Jobfile eines Jobs ausgeben (cat)
+# slurm-jobpath <jobid>  - Pfad des Jobfiles ausgeben
+#   Funktioniert für ALLE Job-States: sacct-Historie (auch beendete/gecancelte
+#   Jobs), Fallback scontrol-Queue (laufende/wartende), dann eindeutiges
+#   *.job/*.sh im WorkDir. Auflösunggeteilt mit der TUI (_sh_job_resolve).
+# =============================================================================
+_sh_jobfile_usage() {
+    cat <<'USAGE'
+slurm-jobfile / slurm-jobpath - Jobfile eines beliebigen Jobs finden
+
+  slurm-jobfile <jobid>   Inhalt des Jobfiles ausgeben (cat)
+  slurm-jobpath <jobid>   Pfad des Jobfiles ausgeben
+
+Funktioniert für laufende, wartende UND beendete Jobs (scontrol show job
+kennzeichnet beendete Jobs nicht mehr - dann hilft sacct bzw. der WorkDir-Fallback).
+Auflösungsreihenfolge:
+  1. sacct-Feld Command (sofern der Cluster es liefert)
+  2. scontrol show job (solange der Job im Controller bekannt ist)
+  3. eindeutige *.job/*.sh-Datei im WorkDir des Jobs
+USAGE
+}
+
+slurm-jobpath() {
+    local id="" a
+    for a in "$@"; do
+        case "$a" in
+            -h|--help) _sh_jobfile_usage; return 0 ;;
+            -*) echo "unbekannte Option: $a" >&2; _sh_jobfile_usage >&2; return 1 ;;
+            *) if [[ -z "$id" ]]; then id="$a"; else echo "überzähliges Argument: $a" >&2; return 1; fi ;;
+        esac
+    done
+    [[ -n "$id" ]] || { echo "Usage: slurm-jobpath <jobid>" >&2; return 1; }
+    _sh_need sacct || return 1
+    local path
+    path="$(_sh_jobfile_of "$id")" || {
+        echo "Kein Jobfile für Job $id gefunden (sacct-Historie/Queue leer oder kein eindeutiges *.job/*.sh im WorkDir)." >&2
+        return 1
+    }
+    printf '%s\n' "$path"
+}
+
+slurm-jobfile() {
+    local id="" a
+    for a in "$@"; do
+        case "$a" in
+            -h|--help) _sh_jobfile_usage; return 0 ;;
+            -*) echo "unbekannte Option: $a" >&2; _sh_jobfile_usage >&2; return 1 ;;
+            *) if [[ -z "$id" ]]; then id="$a"; else echo "überzähliges Argument: $a" >&2; return 1; fi ;;
+        esac
+    done
+    [[ -n "$id" ]] || { echo "Usage: slurm-jobfile <jobid>" >&2; return 1; }
+    _sh_need sacct || return 1
+    local path
+    path="$(_sh_jobfile_of "$id")" || {
+        echo "Kein Jobfile für Job $id gefunden (sacct-Historie/Queue leer oder kein eindeutiges *.job/*.sh im WorkDir)." >&2
+        return 1
+    }
+    if [[ ! -r "$path" ]]; then
+        echo "Jobfile nicht lesbar: $path" >&2
+        return 1
+    fi
+    cat "$path"
+}
+
+# =============================================================================
 # slurm-sinfo [-q] - Tier-/Zustands-Matrix, Partition-Belegung, Problem-Nodes
 #   Block 1: Knoten je Hardware-Tier nach Zustand (idle/mixed/alloc/down+drain/sonst)
 #   Block 2: laufende/pending Jobs je Partition (aus squeue)
@@ -832,10 +973,18 @@ _slurm_requeue_complete() {
     COMPREPLY=($(compgen -W "$(_sh_users)" -- "$cur"))
 }
 
+_slurm_jobfile_complete() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    (( COMP_CWORD != 1 )) && return
+    COMPREPLY=($(compgen -W "$(_sh_jobids)" -- "$cur"))
+}
+
 complete -F _slurm_luj_complete slurm-last-user-jobs 2>/dev/null
 complete -F _slurm_q_complete slurm-q 2>/dev/null
 complete -F _slurm_sinfo_complete slurm-sinfo 2>/dev/null
 complete -F _slurm_requeue_complete slurm-requeue-failed 2>/dev/null
+complete -F _slurm_jobfile_complete slurm-jobfile 2>/dev/null
+complete -F _slurm_jobfile_complete slurm-jobpath 2>/dev/null
 
 # =============================================================================
 # slurm-node - Knoten verwalten: Status, Drain/Resume, Wartungsfenster
@@ -2723,65 +2872,6 @@ _stui_pick_jobid() {
     [[ -n "$_STUI_PICK" ]]
 }
 
-# Pfade fuer Jobfile + Logs eines Jobs auflösen (sacct, Fallback scontrol).
-# Setzt _SH_JOB_JOBFILE, _SH_JOB_LOG (Output) und _SH_JOB_ERR (Error, ggf. == _SH_JOB_LOG);
-# rc 1, wenn gar nichts gefunden wurde. Reihenfolge: Jobfile-Direktiven,
-# dann sacct/scontrol-Felder, dann Glob im WorkDir.
-_stui_job_paths() {  # $1 = JobID
-    local id="$1" row
-    _SH_JOB_JOBFILE=""; _SH_JOB_LOG=""; _SH_JOB_ERR=""
-    row="$(_slurm_luj_fetch "$id")"
-    local jobname="" user="" node="" workdir="" stdout="" stderr=""
-    if [[ -n "$row" ]]; then
-        _sh_row_map "$(_sh_luj_fields fetch)" "$row"
-        jobname="${_SH_ROW[JobName]:-}"; user="${_SH_ROW[User]:-}"
-        node="${_SH_ROW[NodeList]%%,*}"; workdir="${_SH_ROW[WorkDir]:-}"
-        stdout="${_SH_ROW[StdOut]:-}"; stderr="${_SH_ROW[StdErr]:-}"
-        [[ -n "${_SH_ROW[Command]:-}" ]] && \
-            _SH_JOB_JOBFILE="$(_sh_resolve_jobfile "${_SH_ROW[Command]}" "$workdir")"
-    else
-        local det cmd
-        det="$(scontrol show job "$id" 2>/dev/null)" || det=""
-        [[ -n "$det" ]] || return 1
-        jobname="$(_sh_sctrl_val "$det" JobName)"
-        user="$(_sh_sctrl_val "$det" UserId)"; user="${user%%(*}"
-        node="$(_sh_sctrl_val "$det" NodeList)"
-        workdir="$(_sh_sctrl_val "$det" WorkDir)"
-        stdout="$(_sh_sctrl_val "$det" StdOut)"
-        stderr="$(_sh_sctrl_val "$det" StdErr)"
-        cmd="$(_sh_sctrl_val "$det" Command)"
-        [[ -n "$cmd" ]] && _SH_JOB_JOBFILE="$(_sh_resolve_jobfile "$cmd" "$workdir")"
-    fi
-    # Fallback ohne Command (sacct-Feld nicht unterstützt): genau ein *.job/*.sh im WorkDir?
-    if [[ -z "$_SH_JOB_JOBFILE" && -n "$workdir" && -d "$workdir" ]]; then
-        local -a cands=() f
-        for f in "$workdir"/*.job "$workdir"/*.sh; do
-            [[ -f "$f" ]] && cands+=("$f")
-        done
-        (( ${#cands[@]} == 1 )) && _SH_JOB_JOBFILE="${cands[0]}"
-    fi
-    # Logs: zuerst aus dem Jobfile (#SBATCH --output/--error), sonst sacct/scontrol
-    local o="" e=""
-    if [[ -n "$_SH_JOB_JOBFILE" && -r "$_SH_JOB_JOBFILE" ]]; then
-        o="$(_sh_jobfile_logpath "$_SH_JOB_JOBFILE" output)"
-        e="$(_sh_jobfile_logpath "$_SH_JOB_JOBFILE" error)"
-        o="$(_sh_expand_logpattern "$o" "$id" "$user" "$node" "$jobname")"
-        e="$(_sh_expand_logpattern "$e" "$id" "$user" "$node" "$jobname")"
-    fi
-    [[ -n "$o" ]] || o="$(_sh_expand_logpattern "$stdout" "$id" "$user" "$node" "$jobname")"
-    [[ -n "$e" ]] || e="$(_sh_expand_logpattern "$stderr" "$id" "$user" "$node" "$jobname")"
-    # relative Pfade gegen das WorkDir auflösen
-    [[ -n "$o" && "$o" != /* && -n "$workdir" ]] && o="$workdir/$o"
-    [[ -n "$e" && "$e" != /* && -n "$workdir" ]] && e="$workdir/$e"
-    [[ -n "$o" ]] && _SH_JOB_LOG="$o"
-    [[ -n "$e" ]] && _SH_JOB_ERR="$e"
-    # Fallback: Glob im WorkDir
-    if [[ -z "$_SH_JOB_LOG" && -n "$workdir" ]]; then
-        _SH_JOB_LOG="$(_sh_glob_logfile "$workdir" "$id")"
-    fi
-    [[ -n "$_SH_JOB_JOBFILE" || -n "$_SH_JOB_LOG" || -n "$_SH_JOB_ERR" ]]
-}
-
 # Datei im TUI durchblättern (20 Zeilen pro Seite, Enter = weiter, q = Ende).
 # $1 = Pfad  $2 = Titel  $3 = start|end (Logs ab Ende, Jobfile ab Anfang)
 _stui_show_file() {
@@ -2821,7 +2911,7 @@ _stui_show_file() {
 # $1 = JobID, $2 = 1 wenn Details schon gezeigt wurden
 _stui_job_actions() {
     local id="$1" shown="${2:-0}" have_paths=0
-    _stui_job_paths "$id" && have_paths=1
+    _sh_job_resolve "$id" && have_paths=1
     while true; do
         local -a acts=() actids=()
         (( shown )) || { acts+=("Details anzeigen        (slurm-last-user-jobs -j)"); actids+=("details"); }

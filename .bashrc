@@ -10,52 +10,11 @@ fi
 
 # User specific aliases and functions
 
-
-
-
-slurm-jobfile() {
-  local jobid="$1"
-  if [[ -z "$jobid" ]]; then
-    echo "Usage: slurm-jobfile <jobid>" >&2
-    return 1
-  fi
-
-  local info state cmd workdir script
-  info="$(scontrol show job "$jobid" 2>/dev/null)" || {
-    echo "Job $jobid not found." >&2
-    return 1
-  }
-
-  state="$(awk -F= '/JobState=/{print $2; exit}' <<< "$info" | awk '{print $1}')"
-
-  cmd="$(awk -F= '/Command=/{print $2; exit}' <<< "$info" | awk '{print $1}')"
-  workdir="$(awk -F= '/WorkDir=/{print $2; exit}' <<< "$info" | awk '{print $1}')"
-
-  if [[ "$cmd" == /* ]]; then
-    script="$cmd"
-  else
-    script="${workdir}/${cmd}"
-  fi
-
-  if [[ ! -r "$script" ]]; then
-    echo "Cannot read job file: $script" >&2
-    return 1
-  fi
-
-  cat "$script"
-}
-
-slurm-jobpath() {
-  local jobid="$1"
-  [[ -z "$jobid" ]] && { echo "Usage: slurm-jobpath <jobid>" >&2; return 1; }
-
-  local info cmd workdir
-  info="$(scontrol show job "$jobid" 2>/dev/null)" || return 1
-  cmd="$(awk -F= '/Command=/{print $2; exit}' <<< "$info" | awk '{print $1}')"
-  workdir="$(awk -F= '/WorkDir=/{print $2; exit}' <<< "$info" | awk '{print $1}')"
-
-  [[ "$cmd" == /* ]] && echo "$cmd" || echo "${workdir}/${cmd}"
-}
+# slurm-jobfile/slurm-jobpath: kommen jetzt aus der Suite unten
+# (~/.slurm-helpers.bash, wird am Ende dieser Datei gesourct und definiert die
+# Funktionen damit neu). Frühere Inline-Definitionen hier entfernt: sie fanden nur
+# laufende/wartende Jobs (scontrol show job); die Suite löst über sacct-Historie
+# + WorkDir-Fallback auch für beendete/gecancelte Jobs auf.
 
 
 

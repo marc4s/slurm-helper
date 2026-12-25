@@ -6,7 +6,7 @@ Anweisungen für Coding-Agents (und Menschen) in diesem Repo. Deutsch, weil Code
 
 Zwei Dateien, sonst nichts:
 
-- `slurm-helpers.bash` — die komplette Suite inkl. TUI (~2820 Zeilen): `slurm-q`, `slurm-me`, `slurm-pending`, `slurm-cancel`, `slurm-gpus`, `slurm-usage`, `slurm-top`, `slurm-last-user-jobs`, `slurm-sinfo`, `slurm-requeue-failed`, `slurm-node` (status/drain/resume/undrain/drained/reserve/windows/release) und `slurm-tui` (Dashboard + Menüs), inkl. Bash-Completion. Source't man die Datei, bekommt man Shell-Funktionen; Direktaufruf (Shebang + `BASH_SOURCE[0] == $0`-Guard) startet das TUI.
+- `slurm-helpers.bash` — die komplette Suite inkl. TUI (~3360 Zeilen): `slurm-q`, `slurm-me`, `slurm-pending`, `slurm-cancel`, `slurm-gpus`, `slurm-usage`, `slurm-top`, `slurm-last-user-jobs`, `slurm-jobfile`/`slurm-jobpath` (Jobfile zu jeder JobID, auch beendeter/gecancellter Jobs), `slurm-sinfo`, `slurm-requeue-failed`, `slurm-node` (status/drain/resume/undrain/drained/reserve/windows/release) und `slurm-tui` (Dashboard + Menüs), inkl. Bash-Completion. Source't man die Datei, bekommt man Shell-Funktionen; Direktaufruf (Shebang + `BASH_SOURCE[0] == $0`-Guard) startet das TUI.
 - `.bashrc` — Muster-bashrc mit der Source-Zeile am Ende:
   `[ -f "$HOME/.slurm-helpers.bash" ] && . "$HOME/.slurm-helpers.bash"`
 
@@ -33,7 +33,7 @@ Hier läuft kein SLURM — alles wird lokal mit Stubs getestet (siehe unten), de
 
 ## Testen ohne Cluster
 
-Stubs in `/tmp/opencode/stubbin/` (`sinfo scontrol squeue scancel sbatch sacct`), Fake-HOME in `/tmp/opencode/fakehome/` (enthält u. a. `windows.tsv` mit Testfenstern), pty-Treiber `/tmp/opencode/ptydrive.py` für interaktive Menüs.
+Stubs in `/tmp/opencode/stubbin/` (`sinfo scontrol squeue scancel sbatch sacct`), Fake-HOME in `/tmp/opencode/fakehome/` (enthält u. a. `windows.tsv` mit Testfenstern und `mechthild/schuetz/{train,vllm}/` mit je genau einem `*.job` + Logs für die Jobfile-Auflösung von 11991/11990), pty-Treiber `/tmp/opencode/ptydrive.py` für interaktive Menüs.
 
 Standard-Invocation:
 
@@ -70,7 +70,7 @@ Antwort-Arten (verifiziert):
 
 1. `bash -n` auf `slurm-helpers.bash` und `.bashrc`
 2. Neue Helper CLI: `slurm-me`, `slurm-pending` (+ `slurm-pending 12010`), `slurm-gpus`, `slurm-usage schuetz 7d`, `slurm-top 1` (ohne TTY: genau ein Render), `slurm-cancel 12001 -y` (Erfolg, rc 0), `slurm-cancel 12002 -y` (fremd → ablehnen, rc 1), `slurm-cancel 11991 -y` (nicht in der Queue → „nicht abbrechbar", rc 1)
-3. `slurm-q`, `slurm-sinfo`, `slurm-last-user-jobs schuetz 5`, `slurm-last-user-jobs -j 11991`
+3. `slurm-q`, `slurm-sinfo`, `slurm-last-user-jobs schuetz 5`, `slurm-last-user-jobs -j 11991`, `slurm-jobfile 11991` (sacct-Pfad), `slurm-jobpath 11990` (Glob-Fallback), `slurm-jobfile 99999` (rc 1 + Meldung), `slurm-jobfile` ohne Argument (Usage, rc 1)
 4. `echo all | slurm-requeue-failed`
 5. `slurm-node status gpuh03`, `drain gpuh03 -y`, `resume gpuh03 -y`, `slurm-node drained` (Enter = Abbruch), `slurm-node drained -y`
 6. `slurm-node reserve "gpuh02 gpuh03" -s 18:00 -e 20:00 -b drain -y`, `windows`, `release maint-… -y`

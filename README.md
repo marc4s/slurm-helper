@@ -89,6 +89,15 @@ slurm-last-user-jobs kollegin 5
 slurm-last-user-jobs -j 11991       # Details zu einem Job
 ```
 
+### `slurm-jobfile` / `slurm-jobpath` — das Jobfile zu jeder JobID
+
+Zeigt das Jobfile zu einer JobID — **auch für beendete, fehlgeschlagene oder gecancelte Jobs**, für die `scontrol show job` nicht mehr funktioniert. Auflösung in drei Stufen: erst das sacct-`Command`-Feld (sofern der Cluster es liefert), dann die scontrol-Queue (laufende/wartende Jobs), sonst die eindeutige `*.job`/`*.sh`-Datei im WorkDir. Dieselbe Auflösung nutzt die TUI für die Jobfile-/Log-Ansicht.
+
+```bash
+slurm-jobfile 11991      # Inhalt des Jobfiles (cat — pipebar)
+slurm-jobpath 11991      # nur der Pfad
+```
+
 ### `slurm-sinfo` — Cluster auf einen Blick
 
 Node-Matrix nach Tier und Zustand (grün idle, rot down, gelb drain, n-antw für non-responding), Belegung je Partition, darunter alle Problem-Nodes mit Grund — bei Node-Fehlern mit Logauszug.
